@@ -8,6 +8,7 @@ Expone la funcionalidad de búsqueda como servicio web
 import os
 import csv
 import gzip
+import hashlib
 import io
 import json
 import re
@@ -940,44 +941,77 @@ def _dt(v):
     return v.isoformat() if v else None
 
 
+_DATOS = {'huella': None, 'cuerpo': None}   # último panel construido (todo menos «yo», que es de cada usuario)
+
+
+def _huella_panel(conn, nombres):
+    """Resumen barato (3 consultas con agregados) de todo lo que alimenta el panel: si no cambia, no se recalcula nada.
+    Toda escritura de un lead actualiza actualizado_en y todo cambio de estado añade un contacto, así que no hay datos viejos."""
+    L = db.leads.c
+    a = tuple(conn.execute(select(func.count(), func.max(L.actualizado_en), func.max(L.id))).one())
+    c = tuple(conn.execute(select(func.count(), func.max(db.contactos.c.id))).one())
+    k = tuple(conn.execute(select(func.count(), func.max(db.consumo.c.id))).one())
+    crudo = repr((a, c, k, sorted(nombres.items()), alertas.cuota_configurada(), date.today().isoformat()))
+    return hashlib.md5(crudo.encode('utf-8')).hexdigest()
+
+
+def _columnas(filas, nombres, transformar=None):
+    """Filas -> {columna: [valores]}. El formato por columnas no repite los nombres en cada registro (el JSON pesa
+    menos de la mitad y se arma más rápido); el navegador lo vuelve a convertir en registros."""
+    cols = list(zip(*filas)) if filas else [()] * len(nombres)
+    transformar = transformar or {}
+    return {n: ([transformar[n](x) for x in c] if n in transformar else list(c)) for n, c in zip(nombres, cols)}
+
+
+def _tipos_opp(v):
+    return [o.get('tipo') for o in _json(v, []) if isinstance(o, dict)]
+
+
 @app.route('/api/analitica/datos')
 def analitica_datos():
-    """Registros compactos para que el panel filtre y recalcule en el navegador (filtros cruzados)."""
+    """Registros compactos (por columnas) para que el panel filtre y recalcule en el navegador (filtros cruzados).
+    Con ETag: si nada cambió desde la última vez, responde 304 sin construir nada."""
     L = db.leads
+    yo = json.dumps({'id': request.user['id'], 'rol': request.user['rol']}, separators=(',', ':'))
     with db.engine.connect() as conn:
         nombres = _nombres_usuarios(conn)
-        leads_ = conn.execute(select(
-            L.c.id, L.c.nombre, L.c.creado_en, L.c.estado, L.c.contactado_en, L.c.canal_contacto, L.c.asignado_a,
-            L.c.nicho, L.c.ciudad, L.c.prioridad, L.c.score, L.c.ticket, L.c.oportunidades, L.c.plantilla, L.c.email,
-            L.c.rating, L.c.resenas, L.c.proximo_seguimiento
-        ).order_by(L.c.id.desc()).limit(5000)).mappings().all()
-        eventos = conn.execute(select(db.contactos.c.lead_id, db.contactos.c.estado, db.contactos.c.fecha,
-                                      db.contactos.c.usuario_id, db.contactos.c.canal)
-                               .order_by(db.contactos.c.id.desc()).limit(30000)).all()
-        consumo_ = conn.execute(select(db.consumo).order_by(db.consumo.c.id.desc()).limit(30000)).mappings().all()
-
-    def tipos(v):
-        return [o.get('tipo') for o in _json(v, []) if isinstance(o, dict)]
-
-    usuarios_ = dict(nombres)
-    usuarios_[0] = 'Sin asignar'
-    return jsonify({
-        'leads': [{
-            'id': r['id'], 'nombre': r['nombre'], 'creado': _dt(r['creado_en']), 'estado': r['estado'],
-            'contactado': _dt(r['contactado_en']), 'canal': r['canal_contacto'], 'usuario': r['asignado_a'] or 0,
-            'sector': r['nicho'] or '—', 'ciudad': r['ciudad'] or '—', 'prioridad': r['prioridad'] or 'baja',
-            'score': r['score'] or 0, 'ticket': r['ticket'], 'oportunidades': tipos(r['oportunidades']),
-            'plantilla': r['plantilla'] or '', 'email': bool(r['email']), 'rating': r['rating'],
-            'resenas': r['resenas'], 'seguimiento': _iso(r['proximo_seguimiento'])} for r in leads_],
-        'eventos': [{'lead': e.lead_id, 'estado': e.estado, 'fecha': _dt(e.fecha), 'usuario': e.usuario_id or 0,
-                     'canal': e.canal} for e in eventos],
-        'consumo': [{'fecha': _dt(c['fecha']), 'tipo': c['tipo'], 'creditos': c['creditos'],
-                     'ahorrados': c['ahorrados'], 'usuario': c['usuario_id'] or 0,
-                     'ciudad': c['ciudad'] or '—', 'sector': c['sector'] or '—'} for c in consumo_],
-        'usuarios': {str(k): v for k, v in usuarios_.items()},
-        'config': {'cuota_mes': alertas.cuota_configurada(), 'hoy': date.today().isoformat()},
-        'yo': {'id': request.user['id'], 'rol': request.user['rol']},
-    })
+        huella = _huella_panel(conn, nombres)
+        etag = f'W/"{huella}-{request.user["id"]}"'
+        if request.headers.get('If-None-Match') == etag:
+            return Response(status=304, headers={'ETag': etag, 'Cache-Control': 'private, no-cache'})
+        if _DATOS['huella'] != huella:
+            leads_ = conn.execute(select(
+                L.c.id, L.c.nombre, L.c.creado_en, L.c.estado, L.c.contactado_en, L.c.canal_contacto, L.c.asignado_a,
+                L.c.nicho, L.c.ciudad, L.c.prioridad, L.c.score, L.c.ticket, L.c.oportunidades, L.c.plantilla, L.c.email,
+                L.c.rating, L.c.resenas, L.c.proximo_seguimiento
+            ).order_by(L.c.id.desc()).limit(5000)).all()
+            eventos = conn.execute(select(db.contactos.c.lead_id, db.contactos.c.estado, db.contactos.c.fecha,
+                                          db.contactos.c.usuario_id, db.contactos.c.canal)
+                                   .order_by(db.contactos.c.id.desc()).limit(30000)).all()
+            consumo_ = conn.execute(select(db.consumo.c.fecha, db.consumo.c.tipo, db.consumo.c.creditos, db.consumo.c.ahorrados,
+                                           db.consumo.c.usuario_id, db.consumo.c.ciudad, db.consumo.c.sector)
+                                    .order_by(db.consumo.c.id.desc()).limit(30000)).all()
+            usuarios_ = dict(nombres)
+            usuarios_[0] = 'Sin asignar'
+            panel = {
+                'leads': _columnas(leads_, ['id', 'nombre', 'creado', 'estado', 'contactado', 'canal', 'usuario', 'sector', 'ciudad',
+                                            'prioridad', 'score', 'ticket', 'oportunidades', 'plantilla', 'email', 'rating', 'resenas',
+                                            'seguimiento'],
+                                   {'creado': _dt, 'contactado': _dt, 'usuario': lambda x: x or 0, 'sector': lambda x: x or '—',
+                                    'ciudad': lambda x: x or '—', 'prioridad': lambda x: x or 'baja', 'score': lambda x: x or 0,
+                                    'oportunidades': _tipos_opp, 'plantilla': lambda x: x or '', 'email': bool, 'seguimiento': _iso}),
+                'eventos': _columnas(eventos, ['lead', 'estado', 'fecha', 'usuario', 'canal'], {'fecha': _dt, 'usuario': lambda x: x or 0}),
+                'consumo': _columnas(consumo_, ['fecha', 'tipo', 'creditos', 'ahorrados', 'usuario', 'ciudad', 'sector'],
+                                     {'fecha': _dt, 'usuario': lambda x: x or 0, 'ciudad': lambda x: x or '—', 'sector': lambda x: x or '—'}),
+                'usuarios': {str(k): v for k, v in usuarios_.items()},
+                'config': {'cuota_mes': alertas.cuota_configurada(), 'hoy': date.today().isoformat()},
+            }
+            _DATOS.update(huella=huella, cuerpo=json.dumps(panel, ensure_ascii=False, separators=(',', ':')))
+        cuerpo = _DATOS['cuerpo']
+    resp = Response(cuerpo[:-1] + ',"yo":' + yo + '}', mimetype='application/json')
+    resp.headers['ETag'] = etag
+    resp.headers['Cache-Control'] = 'private, no-cache'
+    return resp
 
 
 # ---------------------------------------------------------------- Vistas guardadas

@@ -791,12 +791,12 @@ def test_lead_a_lead_registra_consumo_de_redes(cliente, monkeypatch):
 def test_datos_del_panel(cliente):
     d = cliente.get("/api/analitica/datos").get_json()
     assert d["config"]["cuota_mes"] >= 1 and len(d["config"]["hoy"]) == 10
-    assert d["leads"] and d["consumo"] and d["eventos"]
-    l = d["leads"][0]
+    assert d["leads"]["id"] and d["consumo"]["tipo"] and d["eventos"]["estado"]            # formato por columnas
     for k in ("id", "creado", "estado", "usuario", "sector", "ciudad", "prioridad", "score", "oportunidades", "plantilla"):
-        assert k in l
-    assert isinstance(l["oportunidades"], list) and "0" in d["usuarios"]
-    assert {c["tipo"] for c in d["consumo"]} <= {"radar", "redes"}
+        assert k in d["leads"] and len(d["leads"][k]) == len(d["leads"]["id"])
+    assert isinstance(d["leads"]["oportunidades"][0], list) and "0" in d["usuarios"]
+    assert set(d["consumo"]["tipo"]) <= {"radar", "redes"}
+    assert len(d["eventos"]["lead"]) == len(d["eventos"]["fecha"]) == len(d["eventos"]["usuario"])
     assert cliente.get("/api/analitica/datos").status_code == 200
 
 
@@ -1889,3 +1889,21 @@ def test_guardar_leads_por_lotes_conserva_ids_estados_y_orden():
     finally:
         with db.engine.begin() as conn:
             conn.execute(_del(db.leads).where(db.leads.c.clave.like("lote-%")))
+
+
+def test_datos_del_panel_con_etag_y_sin_datos_viejos(cliente):
+    r1 = cliente.get("/api/analitica/datos")
+    etag = r1.headers["ETag"]
+    assert r1.status_code == 200 and etag.startswith('W/"') and r1.headers["Cache-Control"] == "private, no-cache"
+    r2 = cliente.get("/api/analitica/datos", headers={"If-None-Match": etag})
+    assert r2.status_code == 304 and not r2.get_data()                              # nada cambió: no se envía ni se calcula nada
+    lid = _crear_lead(nombre="Cambia El Panel", email="panel@negocio.co")
+    r3 = cliente.get("/api/analitica/datos", headers={"If-None-Match": etag})
+    assert r3.status_code == 200 and r3.headers["ETag"] != etag                       # un lead nuevo invalida la caché
+    assert "Cambia El Panel" in r3.get_json()["leads"]["nombre"]
+    e3 = r3.headers["ETag"]
+    assert cliente.patch(f"/api/leads/{lid}", headers=H, json={"estado": "contactado", "canal_contacto": "email"}).status_code == 200
+    r4 = cliente.get("/api/analitica/datos", headers={"If-None-Match": e3})
+    d = r4.get_json()
+    assert r4.status_code == 200 and d["leads"]["estado"][d["leads"]["id"].index(lid)] == "contactado"   # un cambio de estado también
+    assert d["yo"]["rol"] == "admin" and "yo" not in {k for k in d if k != "yo"}

@@ -837,6 +837,16 @@
         return r.json();
     }
 
+    function aRegistros(cols) {
+        const claves = Object.keys(cols), n = claves.length ? cols[claves[0]].length : 0, out = new Array(n);
+        for (let i = 0; i < n; i++) {
+            const o = {};
+            for (let j = 0; j < claves.length; j++) o[claves[j]] = cols[claves[j]][i];
+            out[i] = o;
+        }
+        return out;
+    }
+
     async function cargar() {
         const cont = $id('analiticaCont'), err = $id('errorAnalitica');
         if (err) err.classList.remove('active');
@@ -846,6 +856,8 @@
             const [datos, cuenta, vistas, alerta] = await Promise.all([pedir('/api/analitica/datos'), pedir('/api/serpapi/cuenta').catch(() => null),
                 pedir('/api/vistas').catch(() => ({ vistas: [] })), pedir('/api/alertas/estado').catch(() => null),
                 window.cargarLib('echarts').catch(() => { throw new Error('No se pudo cargar la librería de gráficos (sin conexión). Reintenta.'); })]);
+            // El servidor envía por columnas ({id:[...], estado:[...]}): se vuelve a registros para el resto del panel.
+            ['leads', 'eventos', 'consumo'].forEach((k) => { datos[k] = aRegistros(datos[k]); });
             datos.leads.forEach((l) => { l.f = fechaLocal(l.creado); });
             datos.eventos.forEach((e) => { e.f = fechaLocal(e.fecha); });
             datos.consumo.forEach((c) => { c.f = fechaLocal(c.fecha); });
