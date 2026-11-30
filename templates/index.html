@@ -5,9 +5,34 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Cazador Leads Web</title>
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.5'%3E%3Crect width='24' height='24' rx='4' fill='%23172B45'/%3E%3Ccircle cx='12' cy='12' r='8'/%3E%3Ccircle cx='12' cy='12' r='4'/%3E%3Ccircle cx='12' cy='12' r='1' fill='white'/%3E%3C/svg%3E">
-    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
-    <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
-    <link rel="stylesheet" href="{{ url_for('static', filename='analitica.css') }}">
+    <link rel="preconnect" href="https://unpkg.com" crossorigin>
+    <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+    <link rel="stylesheet" href="{{ asset('app.css') }}">
+    <link rel="stylesheet" href="{{ asset('analitica.css') }}">
+    <script>
+        // Librerías pesadas (mapa ~0,8 MB, gráficos ~1 MB): se descargan solo cuando se necesitan, sin bloquear la carga inicial.
+        (function () {
+            const LIBS = {
+                maplibre: { js: 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js', css: 'https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css', listo: () => window.maplibregl },
+                echarts: { js: 'https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js', listo: () => window.echarts }
+            };
+            const promesas = {};
+            window.cargarLib = function (nombre) {
+                if (promesas[nombre]) return promesas[nombre];
+                const lib = LIBS[nombre];
+                promesas[nombre] = new Promise((ok, mal) => {
+                    if (lib.listo()) return ok();
+                    if (lib.css) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = lib.css; document.head.append(l); }
+                    const sc = document.createElement('script');
+                    sc.src = lib.js; sc.async = true;
+                    sc.onload = () => ok();
+                    sc.onerror = () => { delete promesas[nombre]; sc.remove(); mal(new Error('No se pudo cargar ' + nombre)); };
+                    document.head.append(sc);
+                });
+                return promesas[nombre];
+            };
+        })();
+    </script>
 </head>
 <body>
     <!-- Iconos Lucide (ISC) incrustados -->
@@ -466,11 +491,9 @@
         </div>
     </dialog>
 
-    <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js"></script>
-    <script src="{{ url_for('static', filename='analitica.js') }}"></script>
-    <script src="{{ url_for('static', filename='ajustes.js') }}"></script>
-    <script src="{{ url_for('static', filename='contacto.js') }}"></script>
+    <script src="{{ asset('analitica.js') }}"></script>
+    <script src="{{ asset('ajustes.js') }}"></script>
+    <script src="{{ asset('contacto.js') }}"></script>
     <script>
     // ------------------------------------------------------------ utilidades
     const ESTADOS = {
@@ -539,7 +562,7 @@
         if (location.hash !== '#' + vista) history.replaceState(null, '', '#' + vista);
         window.scrollTo(0, 0);
         document.body.classList.toggle('ancho', vista === 'analitica');
-        if (vista === 'buscar') setTimeout(() => { iniciarMapa(); if (mapa) mapa.resize(); }, 60);
+        if (vista === 'buscar') setTimeout(() => { Promise.resolve(iniciarMapa()).then(() => { if (mapa) mapa.resize(); }); }, 60);
         if (vista === 'leads') cargarLeads();
         if (vista === 'analitica') cargarAnalitica();
         if (vista === 'contacto' && window.Contacto) window.Contacto.cargar();
@@ -671,9 +694,19 @@
         return [pts];
     }
 
+    let mapaPromesa = null;
+    // Devuelve una promesa que se cumple cuando el mapa existe (o ya se sabe que no se puede crear).
     function iniciarMapa() {
+        if (mapa) return Promise.resolve();
+        if (!mapaPromesa) {
+            mapaPromesa = window.cargarLib('maplibre').then(crearMapa).catch(() => {
+                $('radarHint').textContent = 'No se pudo cargar el mapa 3D (sin conexión). El radar sigue funcionando.';
+            }).finally(() => { mapaPromesa = null; });
+        }
+        return mapaPromesa;
+    }
+    function crearMapa() {
         if (mapa) return;
-        if (!window.maplibregl) { $('radarHint').textContent = 'No se pudo cargar el mapa 3D (sin conexión). El radar sigue funcionando.'; return; }
         try {
             mapa = new maplibregl.Map({ container: 'mapa', style: ESTILO_MAPA, center: [-74.1, 4.6], zoom: 3.2,
                 pitch: 50, bearing: -15, maxPitch: 75, attributionControl: { compact: true } });
@@ -713,8 +746,8 @@
     }
     function detenerOrbita() { if (orbita) cancelAnimationFrame(orbita); orbita = null; }
 
-    function dibujarMapa(leads, centro) {
-        iniciarMapa();
+    async function dibujarMapa(leads, centro) {
+        await iniciarMapa();
         if (!mapa) return;
         cuandoListo(() => {
             limpiarMapa();
@@ -750,9 +783,10 @@
         const clave = (ciudad + '|' + pais).toLowerCase();
         if (!ciudad || !pais || clave === ultimaGeo) return;
         ultimaGeo = clave;
-        iniciarMapa();
+        const mapaListoYa = iniciarMapa();
         try {
             const g = await api('/api/geocodificar?' + new URLSearchParams({ ciudad, pais }));
+            await mapaListoYa;
             if (mapa) { mapa.resize(); mapa.flyTo({ center: [g.lon, g.lat], zoom: 12, pitch: 55, bearing: -20, duration: 2600 }); }
             $('radarHint').textContent = `${ciudad}, ${pais} · pulsa Escanear`;
         } catch (e) { ultimaGeo = ''; }

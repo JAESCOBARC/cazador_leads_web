@@ -10,7 +10,9 @@ simulados/inventados bajo ninguna circunstancia.
 import json
 import os
 import re
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -54,6 +56,7 @@ class CazadorLeads:
         self.advertencias = []
         self.creditos_usados = 0
         self.consultas_cache = 0  # consultas servidas desde la caché (crédito ahorrado)
+        self._contador = threading.Lock()  # los contadores se actualizan desde varios hilos
         self.geo = None
         self.ya_guardado = None  # función opcional: negocio -> bool (omite leads ya guardados)
 
@@ -191,7 +194,8 @@ class CazadorLeads:
         if cache is not None:
             guardado = cache.get(clave)
             if guardado:
-                self.consultas_cache += 1
+                with self._contador:
+                    self.consultas_cache += 1
                 return json.loads(guardado), True
         params = {"engine": "google_maps", "type": "search", "q": query,
                   "ll": f"@{lat},{lon},14z", "api_key": serpapi_key}
@@ -208,7 +212,8 @@ class CazadorLeads:
         if cache is not None:
             cache.set(clave, json.dumps({k: data.get(k) for k in ("local_results", "place_results")},
                                         ensure_ascii=False))
-        self.creditos_usados += 1
+        with self._contador:
+            self.creditos_usados += 1
         return data, False
 
     def buscar_en_google(self, paginas=None, puntos=1, cache=None, progreso=None):
@@ -262,15 +267,38 @@ class CazadorLeads:
         vistos, lugares = set(), []
         total_pasos = puntos * paginas
         paso = 0
+        offsets = self._OFFSETS[:puntos]
+        # La página 1 de cada punto se pedía siempre, así que pedirlas a la vez no cambia los créditos y acorta la espera
+        # (hasta 9 consultas seguidas de ~1-2 s). El primer punto va solo: si falla (clave inválida, sin cuota) se corta igual que antes.
+        primeras = {}
+
+        def pedir_primera(i):
+            dlat, dlon = offsets[i]
+            try:
+                return self._consultar_serpapi(serpapi_key, query, geo["lat"] + dlat, geo["lon"] + dlon, 0, cache)
+            except (requests.exceptions.RequestException, RuntimeError) as e:
+                return e
+
         try:
-            for dlat, dlon in self._OFFSETS[:puntos]:
+            if len(offsets) > 1:
+                primeras[0] = pedir_primera(0)
+                if not isinstance(primeras[0], Exception):
+                    with ThreadPoolExecutor(max_workers=min(5, len(offsets) - 1)) as ex:
+                        for i, r in zip(range(1, len(offsets)), ex.map(pedir_primera, range(1, len(offsets)))):
+                            primeras[i] = r
+            for i, (dlat, dlon) in enumerate(offsets):
                 for pag in range(paginas):
                     paso += 1
                     if progreso:
                         progreso(paso, total_pasos)
                     try:
-                        data, _ = self._consultar_serpapi(serpapi_key, query, geo["lat"] + dlat,
-                                                          geo["lon"] + dlon, pag * 20, cache)
+                        if pag == 0 and i in primeras:
+                            if isinstance(primeras[i], Exception):
+                                raise primeras[i]
+                            data, _ = primeras[i]
+                        else:
+                            data, _ = self._consultar_serpapi(serpapi_key, query, geo["lat"] + dlat,
+                                                              geo["lon"] + dlon, pag * 20, cache)
                     except (requests.exceptions.RequestException, RuntimeError) as e:
                         if not lugares:
                             raise

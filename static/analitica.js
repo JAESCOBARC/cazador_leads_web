@@ -842,8 +842,10 @@
         if (err) err.classList.remove('active');
         if (!construido && !DATA) cont.innerHTML = '<div class="vacio-viz">Cargando el panel…</div>';
         try {
+            // La librería de gráficos (~1 MB) se descarga aquí, en paralelo con los datos, y no al abrir la app.
             const [datos, cuenta, vistas, alerta] = await Promise.all([pedir('/api/analitica/datos'), pedir('/api/serpapi/cuenta').catch(() => null),
-                pedir('/api/vistas').catch(() => ({ vistas: [] })), pedir('/api/alertas/estado').catch(() => null)]);
+                pedir('/api/vistas').catch(() => ({ vistas: [] })), pedir('/api/alertas/estado').catch(() => null),
+                window.cargarLib('echarts').catch(() => { throw new Error('No se pudo cargar la librería de gráficos (sin conexión). Reintenta.'); })]);
             datos.leads.forEach((l) => { l.f = fechaLocal(l.creado); });
             datos.eventos.forEach((e) => { e.f = fechaLocal(e.fecha); });
             datos.consumo.forEach((c) => { c.f = fechaLocal(c.fecha); });

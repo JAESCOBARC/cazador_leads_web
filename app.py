@@ -7,11 +7,13 @@ Expone la funcionalidad de búsqueda como servicio web
 
 import os
 import csv
+import gzip
 import io
 import json
 import re
 import secrets
 import time
+from collections import Counter
 
 import requests
 from datetime import date, timedelta
@@ -50,20 +52,78 @@ BASE_DIR = Path(__file__).parent
 
 db.init_db()
 
+# ---------------------------------------------------------------- Rendimiento: compresión y caché de estáticos
+
+_COMPRIMIBLES = ('text/', 'application/json', 'application/javascript', 'image/svg+xml')
+
+
+@app.after_request
+def optimizar_respuesta(resp):
+    """gzip para texto (HTML, JSON, JS, CSS, CSV: se reduce entre 5 y 10 veces) y caché larga para los estáticos versionados."""
+    if request.endpoint == 'static' and request.args.get('v') and resp.status_code == 200:
+        resp.headers['Cache-Control'] = 'public, max-age=31536000, immutable'
+    if (resp.status_code != 200 or 'Content-Encoding' in resp.headers or not resp.mimetype
+            or not resp.mimetype.startswith(_COMPRIMIBLES) or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()):
+        return resp
+    resp.direct_passthrough = False
+    datos = resp.get_data()
+    if len(datos) < 600:
+        return resp
+    resp.set_data(gzip.compress(datos, 5))
+    resp.headers['Content-Encoding'] = 'gzip'
+    resp.headers.add('Vary', 'Accept-Encoding')
+    etag = resp.headers.get('ETag')
+    if etag and not etag.startswith('W/'):
+        resp.headers['ETag'] = 'W/' + etag
+    return resp
+
+
+@app.context_processor
+def _estaticos():
+    def asset(nombre):
+        """URL de un estático con su fecha de modificación: se cachea un año y se renueva solo al cambiar el archivo."""
+        try:
+            v = int((BASE_DIR / 'static' / nombre).stat().st_mtime)
+        except OSError:
+            v = 0
+        return url_for('static', filename=nombre, v=v)
+    return {'asset': asset}
+
+
 # ---------------------------------------------------------------- Autenticación
 
 _intentos = {}  # ip -> (fallos, primer_fallo_ts)
 MAX_FALLOS, VENTANA = 5, 600
 
 
+# Caché corta de usuarios: evita una consulta a la base por cada petición (en Postgres remoto son varios ms cada vez).
+# Solo se guardan usuarios activos y se vacía al crear o editar usuarios, así que desactivar a alguien surte efecto ya.
+_USUARIOS = {}      # uid -> (momento, usuario)
+_NOMBRES = {'t': 0.0, 'd': None}
+USUARIOS_TTL = 10
+
+
+def invalidar_usuarios():
+    _USUARIOS.clear()
+    _NOMBRES.update(t=0.0, d=None)
+
+
 def usuario_actual():
     uid = session.get('uid')
     if not uid:
         return None
+    hit = _USUARIOS.get(uid)
+    if hit and time.time() - hit[0] < USUARIOS_TTL:
+        return dict(hit[1])
     with db.engine.connect() as conn:
         row = conn.execute(select(db.usuarios).where(
             db.usuarios.c.id == uid, db.usuarios.c.activo.is_(True))).mappings().first()
-    return dict(row) if row else None
+    if not row:
+        _USUARIOS.pop(uid, None)
+        return None
+    user = dict(row)
+    _USUARIOS[uid] = (time.time(), user)
+    return dict(user)
 
 
 @app.before_request
@@ -209,16 +269,16 @@ def _lead_dict(r, nombres):
         'whatsapp': r['whatsapp'] or '', 'redes_sociales': r['redes_sociales'] or '',
         'direccion': r['direccion'] or '', 'nicho': r['nicho'] or '', 'ciudad': r['ciudad'] or '',
         'pais': r['pais'] or '', 'canal_recomendado': r['canal_recomendado'],
-        'asunto': r['asunto'] or '', 'cuerpo': r['cuerpo'] or '', 'estado': r['estado'],
+        'asunto': r.get('asunto') or '', 'cuerpo': r.get('cuerpo') or '', 'estado': r['estado'],
         'canal_contacto': r['canal_contacto'], 'asignado_a': r['asignado_a'],
         'asignado_nombre': nombres.get(r['asignado_a']), 'contactado_en': _iso(r['contactado_en']),
-        'proximo_seguimiento': _iso(r['proximo_seguimiento']), 'notas': r['notas'] or '',
+        'proximo_seguimiento': _iso(r['proximo_seguimiento']), 'notas': r.get('notas') or '',
         'creado_en': _iso(r['creado_en']),
         'rating': r['rating'], 'resenas': r['resenas'], 'tipo': r['tipo'] or '', 'lat': r['lat'], 'lon': r['lon'],
         'web_url': r['web_url'] or '', 'tiene_web': r['tiene_web'], 'maps_url': r['maps_url'] or '',
         'score': r['score'] or 0, 'prioridad': r['prioridad'], 'ticket': r['ticket'],
         'competidores': r['competidores'], 'plantilla': r['plantilla'],
-        'oportunidades': _json(r['oportunidades'], []), 'diagnostico': _json(r['diagnostico'], {}),
+        'oportunidades': _json(r['oportunidades'], []), 'diagnostico': _json(r.get('diagnostico'), {}),
         'escaneado_en': _iso(r['escaneado_en']),
     }
 
@@ -231,7 +291,11 @@ def _json(v, defecto):
 
 
 def _nombres_usuarios(conn):
-    return {u.id: u.nombre for u in conn.execute(select(db.usuarios.c.id, db.usuarios.c.nombre))}
+    if _NOMBRES['d'] is not None and time.time() - _NOMBRES['t'] < USUARIOS_TTL:
+        return _NOMBRES['d']
+    d = {u.id: u.nombre for u in conn.execute(select(db.usuarios.c.id, db.usuarios.c.nombre))}
+    _NOMBRES.update(t=time.time(), d=d)
+    return d
 
 
 @app.route('/api/leads')
@@ -260,9 +324,12 @@ def listar_leads():
         like = f'%{q}%'
         cond.append(or_(func.lower(L.c.nombre).like(like), func.lower(L.c.telefono).like(like),
                         func.lower(L.c.nicho).like(like), func.lower(L.c.ciudad).like(like)))
+    # La lista no necesita el diagnóstico completo, el mensaje ni las notas (pesan mucho): se piden al abrir el lead.
+    pesadas = {'diagnostico', 'cuerpo', 'asunto', 'notas'}
+    columnas = [c for c in L.c if c.name not in pesadas]
     with db.engine.connect() as conn:
         nombres = _nombres_usuarios(conn)
-        rows = conn.execute(select(L).where(*cond).order_by(func.coalesce(L.c.score, 0).desc(), L.c.creado_en.desc(), L.c.id.desc())
+        rows = conn.execute(select(*columnas).where(*cond).order_by(func.coalesce(L.c.score, 0).desc(), L.c.creado_en.desc(), L.c.id.desc())
                             .limit(500)).mappings().all()
     return jsonify({'leads': [_lead_dict(r, nombres) for r in rows]})
 
@@ -798,9 +865,13 @@ def por_oportunidad(rows):
 def analitica():
     with db.engine.connect() as conn:
         nombres = _nombres_usuarios(conn)
-        rows = conn.execute(select(db.leads)).mappings().all()
-        ev = conn.execute(select(db.contactos.c.estado, db.contactos.c.fecha)).all()
+        L = db.leads.c
+        rows = conn.execute(select(L.estado, L.canal_contacto, L.asignado_a, L.nicho, L.ciudad, L.prioridad, L.plantilla,
+                                   L.proximo_seguimiento, L.oportunidades)).mappings().all()
+        ev = conn.execute(select(db.contactos.c.estado, db.contactos.c.fecha)
+                          .where(db.contactos.c.estado == 'contactado')).all()
 
+    por_estado = Counter(r['estado'] for r in rows)
     contactados = [r for r in rows if r['estado'] != 'nuevo']
     respondieron = [r for r in rows if r['estado'] in ('respondio', 'reunion', 'cerrado')]
     cerrados = [r for r in rows if r['estado'] == 'cerrado']
@@ -848,7 +919,7 @@ def analitica():
             'tasa_respuesta': pct(len(respondieron), len(contactados)),
             'tasa_cierre': pct(len(cerrados), len(contactados)), 'seguimientos_pendientes': pendientes,
         },
-        'embudo': [{'estado': e, 'total': sum(1 for r in rows if r['estado'] == e)} for e in db.ESTADOS],
+        'embudo': [{'estado': e, 'total': por_estado[e]} for e in db.ESTADOS],
         'por_canal': [d for d in agrupar(lambda r: r['canal_contacto']) if d['nombre'] != '—'],
         'por_nicho': agrupar(lambda r: r['nicho'])[:10],
         'por_ciudad': agrupar(lambda r: r['ciudad'])[:10],
@@ -1172,6 +1243,7 @@ def crear_usuario():
                 rol=rol, activo=True, creado_en=db.ahora()))
     except IntegrityError:
         return jsonify({'error': 'Ese usuario ya existe'}), 409
+    invalidar_usuarios()
     return jsonify({'ok': True}), 201
 
 
@@ -1198,6 +1270,7 @@ def editar_usuario(uid):
         res = conn.execute(update(db.usuarios).where(db.usuarios.c.id == uid).values(**cambios))
         if not res.rowcount:
             return jsonify({'error': 'Usuario no encontrado'}), 404
+    invalidar_usuarios()
     return jsonify({'ok': True})
 
 

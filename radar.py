@@ -146,6 +146,7 @@ def _ejecutar(job, ciudad, pais, sectores, cobertura, analizar_webs):
         existentes = _claves_existentes()
         a_guardar, total_negocios = [], 0
         mejor = {}  # clave -> lead: un negocio puede salir en varios sectores; se queda el de mayor score
+        posicion = {}  # clave -> posición en a_guardar (evita buscarla con .index())
         for cz, negocios in grupos:
             total_negocios += len(negocios)
             con_web = [n for n in negocios if n["tiene_web"]]
@@ -164,7 +165,7 @@ def _ejecutar(job, ciudad, pais, sectores, cobertura, analizar_webs):
                 previo = mejor.get(l["clave"])
                 if previo is not None:
                     if l["score"] > previo["score"]:
-                        a_guardar[a_guardar.index(previo)] = l
+                        a_guardar[posicion[l["clave"]]] = l
                         mejor[l["clave"]] = l
                     continue
                 if l["clave"] in existentes:
@@ -174,6 +175,7 @@ def _ejecutar(job, ciudad, pais, sectores, cobertura, analizar_webs):
                 else:
                     continue
                 mejor[l["clave"]] = l
+                posicion[l["clave"]] = len(a_guardar)
                 a_guardar.append(l)
             sector_cuenta[cz.nicho] = {"nicho": cz.nicho, "ticket": escaner.ticket_del_nicho(cz.nicho),
                                        "encontrados": len(negocios), "con_oportunidad": len(leads)}
@@ -230,12 +232,19 @@ def _columnas_diagnostico(l):
 def guardar_leads(leads, user_id=None):
     """Inserta leads nuevos y refresca el diagnóstico de los ya existentes (sin tocar su estado,
     asignación ni notas). Devuelve, por posición, {id, estado, repetido}."""
-    salida = []
+    if not leads:
+        return []
+    salida = [None] * len(leads)
     with db.engine.begin() as conn:
-        for l in leads:
-            clave = l["clave"]
-            existente = conn.execute(select(db.leads.c.id, db.leads.c.estado)
-                                     .where(db.leads.c.clave == clave)).first()
+        # Una sola consulta para saber cuáles ya existen (antes era una por lead).
+        claves = [l["clave"] for l in leads]
+        existentes = {}
+        for i in range(0, len(claves), 500):
+            existentes.update({r.clave: r for r in conn.execute(
+                select(db.leads.c.id, db.leads.c.clave, db.leads.c.estado).where(db.leads.c.clave.in_(claves[i:i + 500])))})
+        nuevos = []   # (posición, valores)
+        for pos, l in enumerate(leads):
+            existente = existentes.get(l["clave"])
             cols = _columnas_diagnostico(l)
             if existente:
                 if existente.estado == "nuevo":  # aún sin contactar: mensaje al día
@@ -243,10 +252,10 @@ def guardar_leads(leads, user_id=None):
                                 canal_recomendado=l.get("canal_recomendado"), plantilla=l.get("plantilla"))
                 conn.execute(update(db.leads).where(db.leads.c.id == existente.id)
                              .values(**cols, actualizado_en=db.ahora()))
-                salida.append({"id": existente.id, "estado": existente.estado, "repetido": True})
+                salida[pos] = {"id": existente.id, "estado": existente.estado, "repetido": True}
                 continue
             valores = dict(
-                clave=clave, nombre=l["nombre"], telefono=_limpio(l.get("telefono")),
+                clave=l["clave"], nombre=l["nombre"], telefono=_limpio(l.get("telefono")),
                 email=l.get("email_real") or "", whatsapp=l.get("whatsapp") or "",
                 redes_sociales=l.get("redes_sociales") or "", direccion=_limpio(l.get("direccion")),
                 nicho=l["nicho"], ciudad=l["ciudad"], pais=l["pais"],
@@ -254,8 +263,14 @@ def guardar_leads(leads, user_id=None):
                 cuerpo=l.get("cuerpo") or "", plantilla=l.get("plantilla"), estado="nuevo",
                 creado_en=db.ahora(), actualizado_en=db.ahora())
             valores.update(cols)
-            res = conn.execute(insert(db.leads).values(**valores))
-            salida.append({"id": res.inserted_primary_key[0], "estado": "nuevo", "repetido": False})
+            nuevos.append((pos, valores))   # mismas columnas en todas las filas: requisito de la inserción por lotes
+        # Inserción por lotes: una ida a la base por cada 200 leads en lugar de una por lead.
+        for i in range(0, len(nuevos), 200):
+            trozo = nuevos[i:i + 200]
+            ids = {r.clave: r.id for r in conn.execute(
+                insert(db.leads).returning(db.leads.c.id, db.leads.c.clave), [v for _, v in trozo])}
+            for pos, v in trozo:
+                salida[pos] = {"id": ids[v["clave"]], "estado": "nuevo", "repetido": False}
     return salida
 
 

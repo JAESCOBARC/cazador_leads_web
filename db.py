@@ -35,7 +35,8 @@ def _url():
     return url
 
 
-engine = create_engine(_url(), pool_pre_ping=True, future=True)
+# pool_recycle: Postgres gratuito (Neon/Render) cierra las conexiones ociosas; se renuevan antes de que eso ocurra.
+engine = create_engine(_url(), pool_pre_ping=True, pool_recycle=280, future=True)
 metadata = MetaData()
 
 
@@ -70,13 +71,13 @@ leads = Table(
     Column('canal_recomendado', String(20)),
     Column('asunto', Text),
     Column('cuerpo', Text),
-    Column('estado', String(20), nullable=False, default='nuevo'),
+    Column('estado', String(20), nullable=False, default='nuevo', index=True),
     Column('canal_contacto', String(20)),
-    Column('asignado_a', Integer, ForeignKey('usuarios.id')),
+    Column('asignado_a', Integer, ForeignKey('usuarios.id'), index=True),
     Column('contactado_en', DateTime),
-    Column('proximo_seguimiento', Date),
+    Column('proximo_seguimiento', Date, index=True),
     Column('notas', Text),
-    Column('creado_en', DateTime, nullable=False, default=ahora),
+    Column('creado_en', DateTime, nullable=False, default=ahora, index=True),
     Column('actualizado_en', DateTime, nullable=False, default=ahora),
     # --- Radar: datos reales de Maps + diagnóstico de oportunidades ---
     Column('rating', Float),
@@ -88,7 +89,7 @@ leads = Table(
     Column('tiene_web', Boolean),
     Column('maps_url', String(500)),
     Column('score', Integer),
-    Column('prioridad', String(10)),
+    Column('prioridad', String(10), index=True),
     Column('ticket', String(10)),
     Column('competidores', Integer),
     Column('oportunidades', Text),   # JSON: lista de oportunidades detectadas
@@ -100,12 +101,12 @@ leads = Table(
 contactos = Table(
     'contactos', metadata,
     Column('id', Integer, primary_key=True),
-    Column('lead_id', Integer, ForeignKey('leads.id', ondelete='CASCADE'), nullable=False),
+    Column('lead_id', Integer, ForeignKey('leads.id', ondelete='CASCADE'), nullable=False, index=True),
     Column('usuario_id', Integer, ForeignKey('usuarios.id')),
     Column('estado', String(20), nullable=False),
     Column('canal', String(20)),
     Column('nota', Text),
-    Column('fecha', DateTime, nullable=False, default=ahora),
+    Column('fecha', DateTime, nullable=False, default=ahora, index=True),
     Column('plantilla', String(60)),
 )
 
@@ -114,7 +115,7 @@ cache_busqueda = Table(
     'cache_busqueda', metadata,
     Column('clave', String(255), primary_key=True),
     Column('datos', Text, nullable=False),
-    Column('creado_en', DateTime, nullable=False, default=ahora),
+    Column('creado_en', DateTime, nullable=False, default=ahora, index=True),
 )
 
 
@@ -122,7 +123,7 @@ cache_busqueda = Table(
 consumo = Table(
     'consumo', metadata,
     Column('id', Integer, primary_key=True),
-    Column('fecha', DateTime, nullable=False, default=ahora),
+    Column('fecha', DateTime, nullable=False, default=ahora, index=True),
     Column('tipo', String(20), nullable=False),          # radar | redes
     Column('creditos', Integer, nullable=False, default=0),
     Column('ahorrados', Integer, nullable=False, default=0),
@@ -161,14 +162,14 @@ alertas_enviadas = Table(
 envios = Table(
     'envios', metadata,
     Column('id', Integer, primary_key=True),
-    Column('lead_id', Integer, nullable=False),
+    Column('lead_id', Integer, nullable=False, index=True),
     Column('usuario_id', Integer, ForeignKey('usuarios.id')),
     Column('destino', String(255), nullable=False),
     Column('asunto', String(255)),
     Column('estado', String(20), nullable=False),    # enviado | error
     Column('error', String(255)),
     Column('cuerpo', Text),                           # texto enviado (sin la línea de baja)
-    Column('fecha', DateTime, nullable=False, default=ahora),
+    Column('fecha', DateTime, nullable=False, default=ahora, index=True),
 )
 
 
@@ -229,6 +230,7 @@ def init_db():
     metadata.create_all(engine)
     _migrar()
     _crear_admin_inicial()
+    _purgar_cache()
 
 
 def _migrar():
@@ -244,6 +246,20 @@ def _migrar():
                 if col.name not in existentes and col.nullable:
                     tipo = col.type.compile(engine.dialect)
                     conn.execute(text(f'ALTER TABLE {tabla.name} ADD COLUMN {col.name} {tipo}'))
+    # create_all solo crea los índices de las tablas nuevas: los de las tablas que ya existían se crean aquí.
+    with engine.begin() as conn:
+        for tabla in metadata.sorted_tables:
+            for ix in tabla.indexes:
+                ix.create(conn, checkfirst=True)
+
+
+def _purgar_cache(dias=30):
+    """La caché de SerpAPI solo vale 7 días: borra lo viejo para que la base no crezca sin límite."""
+    try:
+        with engine.begin() as conn:
+            conn.execute(delete(cache_busqueda).where(cache_busqueda.c.creado_en < ahora() - timedelta(days=dias)))
+    except Exception as e:  # noqa: BLE001 - nunca debe impedir el arranque
+        print(f"[CACHE] No se pudo purgar: {e}")
 
 
 def cache_get(clave, ttl_dias=7):

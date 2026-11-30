@@ -1754,3 +1754,138 @@ def test_csv_incluye_la_url_de_la_web_solo_si_tiene(cliente):
     b = next(f for f in filas if f["Nombre"] == "Solo Red Csv")
     assert a["Tiene web"] == "Sí" and a["URL de la web"] == "https://conweb.co" and a["Otro enlace de Maps (red, directorio)"] == ""
     assert b["Tiene web"] == "No" and b["URL de la web"] == "" and b["Otro enlace de Maps (red, directorio)"] == "https://instagram.com/solored"
+
+
+# ---- rendimiento: búsqueda en paralelo, gzip, lista ligera, índices y guardado por lotes
+def _buscador_falso(monkeypatch, falsa):
+    from cazador_leads import CazadorLeads
+    monkeypatch.setenv("SERPAPI_KEY", "clave-de-prueba-1234567")
+    cz = CazadorLeads(".")
+    cz.nicho, cz.ciudad, cz.pais = "dentistas", "Cali", "Colombia"
+    monkeypatch.setattr(cz, "geocodificar", lambda c, p: {"lat": 3.4, "lon": -76.5, "display_name": "Cali"})
+    monkeypatch.setattr(cz, "_consultar_serpapi", lambda *a: falsa(cz, *a))
+    return cz
+
+
+def test_busqueda_pide_los_puntos_a_la_vez_sin_cambiar_resultados_ni_creditos(monkeypatch):
+    import threading
+    llamadas, candado = [], threading.Lock()
+
+    def falsa(cz, key, query, lat, lon, start, cache):
+        punto = round((lat - 3.4) * 1000)
+        with candado:
+            llamadas.append((punto, start))
+        with cz._contador:
+            cz.creditos_usados += 1
+        n = 20 if start == 0 else 5
+        lugares = [{"place_id": f"p{punto}-{start}-{i}", "title": f"Negocio {punto}-{start}-{i}", "address": "x"} for i in range(n)]
+        lugares[0]["place_id"] = "comun"            # el mismo negocio sale en todos los puntos: no debe duplicarse
+        return {"local_results": lugares}, False
+
+    cz = _buscador_falso(monkeypatch, falsa)
+    negocios = cz.buscar_en_google(paginas=2, puntos=3)
+    assert cz.creditos_usados == 6 and len(llamadas) == 6                       # 3 puntos x 2 páginas, igual que en secuencial
+    assert llamadas[0] == (0, 0)                                                # el primer punto se pide el primero
+    assert len(negocios) == 70                                                  # 75 resultados; 'comun' sale 6 veces y cuenta una
+    assert [n["nombre"] for n in negocios[:2]] == ["Negocio 0-0-0", "Negocio 0-0-1"]            # el orden es el de siempre
+
+
+def test_busqueda_si_falla_el_primer_punto_no_lanza_las_demas(monkeypatch):
+    llamadas = []
+
+    def falsa(cz, key, query, lat, lon, start, cache):
+        llamadas.append(1)
+        raise RuntimeError("SerpAPI: Invalid API key")
+
+    cz = _buscador_falso(monkeypatch, falsa)
+    assert cz.buscar_en_google(paginas=2, puntos=5) == []
+    assert "Invalid API key" in cz.error_busqueda and len(llamadas) == 1       # nada de gastar 5 consultas con una clave mala
+
+
+def test_respuestas_comprimidas_y_estaticos_con_cache_larga(cliente):
+    import gzip as _gz
+    import re
+    sin = cliente.get("/")
+    assert "Content-Encoding" not in sin.headers
+    con = cliente.get("/", headers={"Accept-Encoding": "gzip, deflate"})
+    assert con.headers["Content-Encoding"] == "gzip" and "Accept-Encoding" in con.headers["Vary"]
+    html = _gz.decompress(con.get_data()).decode()
+    assert html == sin.get_data(as_text=True) and len(con.get_data()) < len(sin.get_data()) / 3
+    css = re.search(r'href="(/static/app\.css\?v=\d+)"', html).group(1)       # el estático lleva su versión
+    r = cliente.get(css, headers={"Accept-Encoding": "gzip"})
+    assert "immutable" in r.headers["Cache-Control"] and r.headers["Content-Encoding"] == "gzip"
+    assert b":root" in _gz.decompress(r.get_data()) or len(_gz.decompress(r.get_data())) > 1000
+    assert "immutable" not in cliente.get("/static/app.css").headers.get("Cache-Control", "")   # sin versión, no se fija
+    j = cliente.get("/api/yo", headers={"Accept-Encoding": "gzip"})              # respuestas diminutas no se comprimen
+    assert j.status_code == 200 and "Content-Encoding" not in j.headers
+
+
+def test_la_lista_de_leads_no_trae_lo_pesado_pero_el_detalle_si(cliente):
+    import db
+    from sqlalchemy import update as _upd
+    lid = _crear_lead(nombre="Lista Ligera", email="ligera@negocio.co")
+    with db.engine.begin() as conn:
+        conn.execute(_upd(db.leads).where(db.leads.c.id == lid).values(cuerpo="Texto largo del mensaje", asunto="Asunto largo",
+                                                                      notas="Notas internas", diagnostico='{"clase_web":"propia"}'))
+    fila = next(l for l in cliente.get("/api/leads?q=Lista Ligera").get_json()["leads"] if l["id"] == lid)
+    assert fila["cuerpo"] == "" and fila["asunto"] == "" and fila["diagnostico"] == {} and fila["notas"] == ""
+    assert fila["nombre"] == "Lista Ligera" and fila["estado"] == "nuevo" and "oportunidades" in fila
+    d = cliente.get(f"/api/leads/{lid}").get_json()
+    assert d["cuerpo"] == "Texto largo del mensaje" and d["diagnostico"]["clase_web"] == "propia" and d["notas"] == "Notas internas"
+
+
+def test_desactivar_un_usuario_corta_su_sesion_al_instante_aunque_haya_cache(cliente):
+    import app as aplicacion
+    r = cliente.post("/api/usuarios", headers=H, json={"usuario": "temporal", "nombre": "Temporal", "password": "temporal-123", "rol": "usuario"})
+    assert r.status_code in (201, 409)
+    c = aplicacion.app.test_client()
+    assert c.post("/login", data={"usuario": "temporal", "password": "temporal-123"}).status_code == 302
+    assert c.get("/api/yo").status_code == 200 and c.get("/api/yo").status_code == 200      # la segunda sale de la caché
+    uid = next(u["id"] for u in cliente.get("/api/usuarios").get_json()["usuarios"] if u["usuario"] == "temporal")
+    assert cliente.patch(f"/api/usuarios/{uid}", headers=H, json={"activo": False}).status_code == 200
+    assert c.get("/api/yo").status_code == 401
+
+
+def test_indices_creados_tambien_en_bases_ya_existentes(tmp_path):
+    ruta = tmp_path / "antigua.db"
+    con = sqlite3.connect(ruta)
+    con.execute("CREATE TABLE leads (id INTEGER PRIMARY KEY, clave VARCHAR(255) NOT NULL UNIQUE, nombre VARCHAR(255) NOT NULL, "
+                "estado VARCHAR(20) NOT NULL, creado_en DATETIME NOT NULL, actualizado_en DATETIME NOT NULL)")
+    con.execute("CREATE TABLE contactos (id INTEGER PRIMARY KEY, lead_id INTEGER NOT NULL, estado VARCHAR(20) NOT NULL, fecha DATETIME NOT NULL)")
+    con.commit()
+    con.close()
+    import subprocess
+    codigo = ("import os,sqlite3;os.environ['DATABASE_URL']='sqlite:///" + str(ruta).replace("\\", "/") +
+              "';import db;db.init_db();db.init_db();c=sqlite3.connect(r'" + str(ruta) + "');"
+              "print(sorted(r[1] for r in c.execute('PRAGMA index_list(leads)')));"
+              "print(sorted(r[1] for r in c.execute('PRAGMA index_list(contactos)')))")
+    out = subprocess.run([sys.executable, "-c", codigo], cwd=RAIZ, capture_output=True, text=True)
+    for nombre in ("ix_leads_estado", "ix_leads_prioridad", "ix_leads_asignado_a", "ix_leads_creado_en", "ix_leads_proximo_seguimiento",
+                   "ix_contactos_lead_id", "ix_contactos_fecha"):
+        assert nombre in out.stdout, out.stdout + out.stderr
+
+
+def test_guardar_leads_por_lotes_conserva_ids_estados_y_orden():
+    import db
+    import radar
+    from sqlalchemy import delete as _del, select as _sel, update as _upd
+
+    def lead(n, score=50):
+        return {"clave": f"lote-{n}", "nombre": f"Lote {n}", "telefono": "300", "nicho": "x", "ciudad": "Cali", "pais": "Colombia",
+                "oportunidades": [], "diagnostico": {}, "score": score, "prioridad": "media"}
+    try:
+        a = radar.guardar_leads([lead(i) for i in range(450)], 1)              # más de 200: varios lotes
+        assert len(a) == 450 and not any(x["repetido"] for x in a) and len({x["id"] for x in a}) == 450
+        with db.engine.begin() as conn:
+            conn.execute(_upd(db.leads).where(db.leads.c.id == a[3]["id"]).values(estado="contactado"))
+        b = radar.guardar_leads([lead(3, 70), lead(999), lead(5, 80)], 1)
+        assert [x["repetido"] for x in b] == [True, False, True]
+        assert b[0]["id"] == a[3]["id"] and b[0]["estado"] == "contactado" and b[2]["id"] == a[5]["id"]
+        with db.engine.connect() as conn:
+            assert conn.execute(_sel(db.leads.c.clave).where(db.leads.c.id == a[7]["id"])).scalar() == "lote-7"
+            assert conn.execute(_sel(db.leads.c.clave).where(db.leads.c.id == b[1]["id"])).scalar() == "lote-999"
+            assert conn.execute(_sel(db.leads.c.score).where(db.leads.c.id == a[3]["id"])).scalar() == 70      # se refrescó el diagnóstico
+        assert radar.guardar_leads([], 1) == []
+    finally:
+        with db.engine.begin() as conn:
+            conn.execute(_del(db.leads).where(db.leads.c.clave.like("lote-%")))
